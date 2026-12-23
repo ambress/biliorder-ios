@@ -1,21 +1,53 @@
 //
-//  Engines.swift  —  三个功能页的引擎（下单 / 预售 / 监控）
+//  Engines.swift  —  三个功能页的引擎（对齐 Android：OrderFragment / PresaleGrabber / MonitorFragment）
 //
 
 import Foundation
 import Combine
 
-// ============================================================ 下单页
+// ============================================================ 下单页（OrderFragment 的泵）
 @MainActor
 final class OrderEngine: ObservableObject {
     @Published var items: [SavedItem] = Store.shared.savedItems
     @Published var running = false
-    @Published var status: [Int64: String] = [:]
+    @Published var itemStatus: [Int64: String] = [:]
     @Published var logLines: [String] = []
-    @Published var busyItem: Int64? = nil
+    @Published var intervalMs: Int = Store.shared.orderIntervalMs
+    @Published var jitterMs: Int = Store.shared.orderJitterMs
+    @Published var window: Int = Store.shared.orderWindow
+    @Published var autoPay: Bool = Store.shared.autoPay
 
+    private var isBatchOrdering = false
     private var tasks: [Task<Void, Never>] = []
     private let api = OrderAPI()
+    private var statsByItem: [Int64: PumpStats] = [:]
+
+    final class PumpStats {
+        let window: Int
+        var inFlight = 0
+        var confirmSent = 0
+        var createSent = 0
+        var createDone = 0
+        var gateSkip = 0
+        var successCount = 0
+        var placed = false
+        var failReason = "刚刚开始，等待第一个响应…"
+        var rttSum = 0
+        var rttCount = 0
+        var createRttSum = 0
+        var createRttCount = 0
+
+        init(window: Int) { self.window = window }
+        func addRtt(_ ms: Int) { if ms > 0 { rttSum += ms; rttCount += 1 } }
+        func avgRttMs() -> Int { rttCount > 0 ? rttSum / rttCount : 0 }
+        func addCreateRtt(_ ms: Int) { if ms > 0 { createRttSum += ms; createRttCount += 1 } }
+        func avgCreateRttMs() -> Int { createRttCount > 0 ? createRttSum / createRttCount : 0 }
+        func cycleRttMs() -> Int {
+            let c = avgRttMs(), k = avgCreateRttMs()
+            if c > 0 && k > 0 { return Pacing.cycleRttMs(confirm: c, create: k) }
+            return c > 0 ? c : 0
+        }
+    }
 
     func save() { Store.shared.savedItems = items }
 
@@ -28,23 +60,23 @@ final class OrderEngine: ObservableObject {
         let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f.string(from: Date())
     }
 
-    func addItem(itemsIdText: String) {
-        guard let id = Int64(itemsIdText.trimmingCharacters(in: .whitespaces)) else {
-            appendLog("itemsId 无效"); return
-        }
-        busyItem = id
+    // 添加商品（itemsId 或分享链接）
+    func addItem(_ text: String) {
         Task {
-            if let info = await api.itemInfo(itemsId: id) {
-                let item = SavedItem(itemsId: id, skuId: info.skuId, amount: info.price,
-                                     payTotal: info.price, name: info.title, isChecked: true)
+            guard let id = await api.resolveItemsId(text) else {
+                appendLog("解析失败：\(text)"); return
+            }
+            guard let info = await api.itemInfo(itemsId: id) else {
+                appendLog("获取商品信息失败 itemsId=\(id)"); return
+            }
+            let item = SavedItem(itemsId: id, skuId: info.skuId, amount: info.price,
+                                 payTotal: info.price, couponCode: "", name: info.title, isChecked: true)
+            await MainActor.run {
                 if let idx = items.firstIndex(where: { $0.itemsId == id }) { items[idx] = item }
                 else { items.insert(item, at: 0) }
                 save()
-                appendLog("已添加 \(info.title) sku=\(info.skuId) 价=\(info.price)")
-            } else {
-                appendLog("获取商品信息失败 itemsId=\(id)")
+                appendLog("已添加：\(info.title) sku=\(info.skuId) 价=\(info.price)")
             }
-            busyItem = nil
         }
     }
 
@@ -62,153 +94,180 @@ final class OrderEngine: ObservableObject {
     func start() {
         guard !running else { return }
         let checked = items.filter { $0.isChecked }
-        guard !checked.isEmpty else { appendLog("没有勾选商品"); return }
-        guard !Store.shared.orderAccessKey.isEmpty, !Store.shared.orderTicket.isEmpty else {
-            appendLog("请先导入凭证"); return
-        }
+        guard !checked.isEmpty else { appendLog("请至少勾选一个商品"); return }
+        guard Store.shared.hasOrderCredential else { appendLog("请先导入抓包数据"); return }
         CreateGate.shared.resetCounters()
-        if !Store.shared.orderSessionId.isEmpty { api.sessionId = Store.shared.orderSessionId }
+        isBatchOrdering = true
         running = true
-        appendLog("开始撞单：\(checked.count) 个商品")
-        for it in checked {
-            tasks.append(Task { [weak self] in await self?.pump(it) })
+        appendLog("开始撞单：\(checked.count) 个商品 | 间隔 \(intervalMs)ms ± \(jitterMs)ms | 窗口 \(Pacing.clampWindow(window))")
+        for item in checked {
+            let st = PumpStats(window: Pacing.clampWindow(window))
+            statsByItem[item.itemsId] = st
+            tasks.append(Task { [weak self] in await self?.pump(item, st) })
         }
     }
 
     func stop() {
+        isBatchOrdering = false
         running = false
         tasks.forEach { $0.cancel() }
         tasks.removeAll()
         appendLog("已停止")
     }
 
-    private func pump(_ item: SavedItem) async {
+    private func pump(_ item: SavedItem, _ stats: PumpStats) async {
         let st = Store.shared
-        let api2 = api
-        var attempt = 0
-        while running && !Task.isCancelled {
-            if CreateGate.shared.isBraked() {
-                let remain = Int(CreateGate.shared.brakeRemainMs() / 1000)
-                status[item.itemsId] = "⛔ 刹车中 剩 \(remain)s"
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+        var lastRateAt = Date()
+        var lastRateSends = 0
+
+        while isBatchOrdering && !stats.placed {
+            if stats.inFlight >= stats.window {
+                try? await Task.sleep(nanoseconds: 1_000_000)
                 continue
             }
-            let ci = await api2.confirm(items: [PresaleItem(itemsId: item.itemsId, skuId: item.skuId, price: item.amount)],
-                                        accessKey: st.orderAccessKey, mid: st.orderMid, ticket: st.orderTicket)
-            if !ci.success {
-                status[item.itemsId] = "确认失败：\(ci.message)"
-                try? await Task.sleep(nanoseconds: UInt64(st.orderIntervalMs) * 1_000_000)
-                continue
-            }
-            guard OrderEngine.quoteOK(ci.signInfo) else {
-                status[item.itemsId] = "报价 0（未开售），只重试确认"
-                try? await Task.sleep(nanoseconds: UInt64(st.orderIntervalMs) * 1_000_000)
-                continue
-            }
-            switch CreateGate.shared.tryAcquire() {
-            case .send:
-                let r = await api2.create(items: [PresaleItem(itemsId: item.itemsId, skuId: item.skuId, price: item.amount)],
-                                          signInfo: ci.signInfo, couponCodeId: ci.couponCodeId,
-                                          accessKey: st.orderAccessKey, mid: st.orderMid, ticket: st.orderTicket,
-                                          distId: Int(st.orderDistId) ?? 0, notifyPhone: ci.notifyPhone)
-                CreateGate.shared.finish(message: r.message)
-                if !r.orderIds.isEmpty {
-                    status[item.itemsId] = "✅ 成单 \(r.orderIdsText)"
-                    appendLog("成单 \(item.itemsId): \(r.orderIdsText)")
-                    if st.autoPay { await autoPay(r) }
-                    return
+            stats.inFlight += 1
+            stats.confirmSent += 1
+            let sentAt = Date()
+
+            let confirm = await api.confirmSingle(itemsId: item.itemsId, skuId: item.skuId, price: item.amount,
+                                                  accessKey: st.orderAccessKey, ticket: st.orderTicket,
+                                                  mid: st.orderMid, sessionId: st.orderSessionId,
+                                                  source: st.orderSource, msource: st.orderMsource)
+            stats.addRtt(Int(Date().timeIntervalSince(sentAt) * 1000))
+
+            if confirm.success && !stats.placed {
+                switch CreateGate.shared.tryAcquire() {
+                case .send:
+                    stats.createSent += 1
+                    let createAt = Date()
+                    let r = await api.createSingle(itemsId: item.itemsId, skuId: item.skuId,
+                                                   amount: item.amount, signInfo: confirm.signInfo,
+                                                   couponCodeId: confirm.couponCodeId,
+                                                   accessKey: st.orderAccessKey, ticket: st.orderTicket,
+                                                   mid: st.orderMid, sessionId: st.orderSessionId,
+                                                   distId: Int64(st.orderDistId) ?? 0,
+                                                   source: st.orderSource,
+                                                   notifyPhone: confirm.notifyPhone)
+                    stats.createDone += 1
+                    stats.addCreateRtt(Int(Date().timeIntervalSince(createAt) * 1000))
+                    CreateGate.shared.finish(message: r.message)
+                    await handleCreateResult(item: item, stats: stats, result: r)
+                default:
+                    stats.gateSkip += 1
                 }
-                if r.message.contains("拥挤") { status[item.itemsId] = "前方拥挤，稍后重试" }
-                else { status[item.itemsId] = "未成单：\(r.message.prefix(40))" }
-                attempt = r.message.contains("拥挤") ? attempt + 1 : 0
-            case .busy, .tooSoon:
-                status[item.itemsId] = "闸门挡掉一发（单飞/间隔）"
-            case .braked:
-                status[item.itemsId] = "⛔ 刹车中"
+            } else if !confirm.success {
+                stats.failReason = "确认失败：\(confirm.message)"
             }
-            try? await Task.sleep(nanoseconds: UInt64(st.orderIntervalMs) * 1_000_000)
+            stats.inFlight -= 1
+
+            let now = Date()
+            if Int(now.timeIntervalSince(lastRateAt)) >= 1 {
+                let rate = Pacing.measuredPerSec(stats.confirmSent - lastRateSends,
+                                                 elapsedMs: Int(now.timeIntervalSince(lastRateAt) * 1000))
+                lastRateAt = now
+                lastRateSends = stats.confirmSent
+                itemStatus[item.itemsId] = statusLine(item, stats: stats, rate: rate)
+            }
+
+            // 间隔：interval ± jitter（刹车期间放宽到 1s）
+            var wait = Pacing.waitMs(intervalMs: intervalMs, jitterMs: jitterMs)
+            if CreateGate.shared.isBraked() { wait = max(wait, 1000) }
+            if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait) * 1_000_000) }
         }
     }
 
-    private func autoPay(_ r: OrderResult) async {
-        let st = Store.shared
-        if !r.payChannelParam.isEmpty {
-            _ = PayLauncher.openAlipay(payChannelParam: r.payChannelParam)
-            appendLog("已拉起支付宝")
-            return
+    private func handleCreateResult(item: SavedItem, stats: PumpStats, result: OrderResult) async {
+        if result.success && !result.orderId.isEmpty {
+            stats.successCount += 1
+            stats.placed = true
+            itemStatus[item.itemsId] = "✅ 成功！订单号：\(result.orderId)（confirm \(stats.confirmSent) / create \(stats.createSent)）"
+            appendLog("撞到订单 \(result.orderId)")
+            if stats.successCount == 1 && autoPay {
+                await autoPayFor(item: item, result: result)
+            } else if stats.successCount > 1 {
+                appendLog("又撞到一单：\(result.orderId)（不重复拉起支付宝）")
+            }
+        } else {
+            stats.failReason = result.message
+            itemStatus[item.itemsId] = "未成单：\(result.message.prefix(60))"
         }
-        if !r.payInfo.isEmpty {
+    }
+
+    private func autoPayFor(item: SavedItem, result: OrderResult) async {
+        let st = Store.shared
+        if result.payChannelParam.isEmpty && result.payInfo.isEmpty {
+            appendLog("下单响应未带 payInfo，无法自动支付"); return
+        }
+        var param = result.payChannelParam
+        if param.isEmpty {
             let pay = PayAPI()
-            let (param, msg) = await pay.pay(payInfo: r.payInfo, accessKey: st.orderAccessKey,
-                                             mid: st.orderMid, ticket: st.orderTicket,
-                                             sessionId: st.orderSessionId)
-            if !param.isEmpty {
-                _ = PayLauncher.openAlipay(payChannelParam: param)
-                appendLog("已拉起支付宝（/pay/pay）")
-            } else {
-                appendLog("取支付串失败：\(msg)")
-            }
+            let (p, _, msg) = await pay.preparePayChannelParam(payInfoJson: result.payInfo,
+                                                            accessKey: st.orderAccessKey,
+                                                            ticket: st.orderTicket, mid: st.orderMid,
+                                                            sessionId: st.orderSessionId, usePresale: false)
+            if p.isEmpty { appendLog("取支付串失败：\(msg)"); return }
+            param = p
         }
+        _ = PayLauncher.openAlipay(payChannelParam: param)
+        appendLog("已拉起支付宝")
     }
 
-    /// 报价 > 0 才放行
-    static func quoteOK(_ signInfo: String) -> Bool {
-        guard !signInfo.isEmpty else { return false }
-        let keys = ["payTotalAmountAll", "payTotalAmount", "frontTotalAmount", "payTotalMoneyAll"]
-        for k in keys {
-            if let r = signInfo.range(of: "\"\(k)\"\\s*:\\s*\"?([0-9]+(?:\\.[0-9]+)?)", options: .regularExpression) {
-                let sub = String(signInfo[r])
-                if let colon = sub.range(of: ":") {
-                    let v = sub[colon.upperBound...].trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
-                    if let d = Double(v), d > 0 { return true }
-                }
-            }
-        }
-        return false
+    private func statusLine(_ item: SavedItem, stats: PumpStats, rate: Double) -> String {
+        let gate = CreateGate.shared.statusText()
+        return "[\(item.name)] 已撞 \(stats.confirmSent) | 下单 \(stats.createSent)（回 \(stats.createDone) / 在途 \(stats.inFlight)/\(stats.window) / 闸门挡 \(stats.gateSkip)）| 实发 \(String(format: "%.1f", rate)) 次/秒 | 成功 \(stats.successCount) | RTT \(stats.avgRttMs())ms | \(gate) | 最近：\(stats.failReason)"
     }
 }
 
-// ============================================================ 预售页
+// ============================================================ 预售页（PresaleGrabber：探针 lanes + 判定 + 单发 create）
 @MainActor
 final class PresaleEngine: ObservableObject {
     @Published var items: [PresaleItem] = Store.shared.presaleItems
     @Published var running = false
     @Published var statusLine = "未开始"
     @Published var logLines: [String] = []
-    @Published var successOrders: [String] = []
+    @Published var orderIds: [String] = []
+    @Published var payInfos: [String] = []
+    @Published var attempts = 0
+    @Published var inFlight = 0
+    @Published var intervalMs: Int = Store.shared.presaleIntervalMs
+    @Published var lanes: Int = ProbePump.clampLanes(Store.shared.presaleLanes)
 
     private var task: Task<Void, Never>?
-    // 预售页**独立**的设备身份（对齐 Android：预售页用自己那份抓包头，与下单页互不共用）
-    private let api = OrderAPI(profile: DeviceProfile(seed: "PHK110|OnePlus|9090300|alifenfa|presale"))
+    private let api = OrderAPI()
 
     func save() { Store.shared.presaleItems = items }
+
     func log(_ s: String) {
         logLines.append("\(OrderEngine.hhmmss()) \(s)")
         if logLines.count > 200 { logLines.removeFirst(logLines.count - 200) }
     }
 
     func addItem(_ text: String) {
-        let api2 = api
         Task {
-            guard let id = await api2.resolveItemsId(text) else { log("解析失败：\(text)"); return }
+            guard let id = await api.resolveItemsId(text) else { log("解析失败：\(text)"); return }
             if items.contains(where: { $0.itemsId == id }) { log("已存在 \(id)"); return }
-            guard let info = await api2.itemInfo(itemsId: id) else { log("取商品信息失败"); return }
+            guard let info = await api.itemInfo(itemsId: id) else { log("取商品信息失败"); return }
             var it = PresaleItem(itemsId: id, skuId: info.skuId, price: info.price, name: info.title)
-            // 定金展示兜底：总价 × 15%，真正的值由 confirm 回填
             if let p = Double(info.price) { it.frontAmount = String(format: "%.2f", p * 0.15) }
-            items.append(it)
-            save()
-            log("已加入 \(info.title) 价 \(info.price) 定金 \(it.frontAmount)")
+            await MainActor.run {
+                items.append(it); save()
+                log("已加入 \(info.title) 价 \(info.price) 定金 \(it.frontAmount)")
+            }
         }
     }
 
     func start() {
         guard !running else { return }
         let enabled = items.filter { $0.enabled }
-        guard !enabled.isEmpty else { log("没有启用的商品"); return }
+        guard !enabled.isEmpty else { log("先加入并勾选至少一件商品"); return }
+        guard Store.shared.hasPresaleCredential else { log("请先导入预售凭证"); return }
         CreateGate.shared.resetCounters()
         running = true
-        log("开始抢购：\(enabled.count) 件合单")
+        attempts = 0
+        inFlight = 0
+        orderIds = []
+        payInfos = []
+        log("开始抢购：\(enabled.count) 件一次下单，探测 \(lanes) 路，出发间隔 ≥\(intervalMs)ms")
         task = Task { [weak self] in await self?.loop(enabled) }
     }
 
@@ -220,21 +279,22 @@ final class PresaleEngine: ObservableObject {
 
     private func loop(_ enabled: [PresaleItem]) async {
         let st = Store.shared
-        if !st.presaleSessionId.isEmpty { api.sessionId = st.presaleSessionId }
         while running && !Task.isCancelled {
             if CreateGate.shared.isBraked() {
                 statusLine = "⛔ 刹车中 剩 \(Int(CreateGate.shared.brakeRemainMs() / 1000))s"
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 continue
             }
-            let c = await api.confirm(items: enabled, accessKey: st.presaleAccessKey,
-                                      mid: st.presaleMid, ticket: st.presaleTicket)
+            let c = await api.confirmMulti(items: enabled, accessKey: st.presaleAccessKey,
+                                           ticket: st.presaleTicket, mid: st.presaleMid,
+                                           sessionId: st.presaleSessionId,
+                                           source: st.presaleSource, msource: st.presaleMsource,
+                                           usePresale: true)
             if !c.success {
-                statusLine = "确认失败：\(c.message.prefix(40))"
-                try? await Task.sleep(nanoseconds: UInt64(st.presaleIntervalMs) * 1_000_000)
+                statusLine = "确认失败：\(String(c.message.prefix(40)))"
+                try? await Task.sleep(nanoseconds: UInt64(intervalMs) * 1_000_000)
                 continue
             }
-            // 把服务端逐件定金刷回商品池（顺序对齐、长度不等整批不信）
             if c.frontAmounts.count == enabled.count {
                 for (i, f) in c.frontAmounts.enumerated() where !f.isEmpty && f != "null" {
                     if let idx = items.firstIndex(where: { $0.itemsId == enabled[i].itemsId }) {
@@ -242,53 +302,58 @@ final class PresaleEngine: ObservableObject {
                     }
                 }
             }
-            guard OrderEngine.quoteOK(c.signInfo) else {
+            guard GrabGate.shouldCreate(c.payTotalAmountAll) else {
                 statusLine = "报价 0（未开售），只重试确认"
-                try? await Task.sleep(nanoseconds: UInt64(st.presaleIntervalMs) * 1_000_000)
+                try? await Task.sleep(nanoseconds: UInt64(intervalMs) * 1_000_000)
                 continue
             }
             switch CreateGate.shared.tryAcquire() {
             case .send:
-                let r = await api.create(items: enabled, signInfo: c.signInfo, couponCodeId: c.couponCodeId,
-                                         accessKey: st.presaleAccessKey, mid: st.presaleMid, ticket: st.presaleTicket,
-                                         distId: Int(st.presaleDistId) ?? 0, notifyPhone: c.notifyPhone)
+                attempts += 1
+                let r = await api.createMulti(items: enabled, signInfo: c.signInfo,
+                                              couponCodeId: c.couponCodeId,
+                                              accessKey: st.presaleAccessKey, ticket: st.presaleTicket,
+                                              mid: st.presaleMid, sessionId: st.presaleSessionId,
+                                              distId: Int64(st.presaleDistId) ?? 0,
+                                              source: st.presaleSource, usePresale: true,
+                                              notifyPhone: c.notifyPhone)
                 CreateGate.shared.finish(message: r.message)
                 if !r.orderIds.isEmpty {
-                    successOrders = r.orderIds
+                    orderIds = r.orderIds
+                    payInfos = r.payInfo.isEmpty ? [] : [r.payInfo]
                     statusLine = "✅ 成单 \(r.orderIds.count) 单：\(r.orderIdsText)"
                     log("成单 \(r.orderIdsText)")
                     running = false
                     if st.autoPay { await autoPay(r) }
                     return
                 }
-                statusLine = "未成单：\(r.message.prefix(40))"
+                statusLine = "未成单：\(String(r.message.prefix(40)))"
             case .busy, .tooSoon:
                 statusLine = "闸门挡掉一发"
             case .braked:
                 statusLine = "⛔ 刹车中"
             }
-            try? await Task.sleep(nanoseconds: UInt64(st.presaleIntervalMs) * 1_000_000)
+            try? await Task.sleep(nanoseconds: UInt64(intervalMs) * 1_000_000)
         }
     }
 
     private func autoPay(_ r: OrderResult) async {
         let st = Store.shared
-        if !r.payChannelParam.isEmpty {
-            _ = PayLauncher.openAlipay(payChannelParam: r.payChannelParam)
-            log("已拉起支付宝")
-            return
+        var param = r.payChannelParam
+        if param.isEmpty && !r.payInfo.isEmpty {
+            let pay = PayAPI()
+            let (p, _, msg) = await pay.preparePayChannelParam(payInfoJson: r.payInfo,
+                                                            accessKey: st.presaleAccessKey,
+                                                            ticket: st.presaleTicket, mid: st.presaleMid,
+                                                            sessionId: st.presaleSessionId, usePresale: true)
+            if p.isEmpty { log("取支付串失败：\(msg)"); return }
+            param = p
         }
-        guard !r.payInfo.isEmpty else { return }
-        let pay = PayAPI()
-        let (param, msg) = await pay.pay(payInfo: r.payInfo, accessKey: st.presaleAccessKey,
-                                         mid: st.presaleMid, ticket: st.presaleTicket,
-                                         sessionId: st.presaleSessionId)
         if !param.isEmpty { _ = PayLauncher.openAlipay(payChannelParam: param); log("已拉起支付宝") }
-        else { log("取支付串失败：\(msg)") }
     }
 }
 
-// ============================================================ 监控页
+// ============================================================ 监控页（MonitorFragment）
 @MainActor
 final class MonitorEngine: ObservableObject {
     @Published var favs: [FavItem] = []
@@ -298,8 +363,14 @@ final class MonitorEngine: ObservableObject {
     @Published var autoOrder: Bool = Store.shared.autoOrder
 
     private var task: Task<Void, Never>?
-    // 监控页**独立**的设备身份（对齐 Android：监控用自己那份抓包头）
-    private let api = OrderAPI(profile: DeviceProfile(seed: "PHK110|OnePlus|9090300|alifenfa|fav"))
+    private let api = OrderAPI()
+    private var orderedSet: Set<Int64> = []
+    private var uncheckedSet: Set<Int64> = []
+
+    init() {
+        orderedSet = Set(Store.shared.orderedIds.split(separator: ",").compactMap { Int64($0) })
+        uncheckedSet = Set(Store.shared.uncheckedIds.split(separator: ",").compactMap { Int64($0) })
+    }
 
     func log(_ s: String) {
         logLines.append("\(OrderEngine.hhmmss()) \(s)")
@@ -308,8 +379,7 @@ final class MonitorEngine: ObservableObject {
 
     func start() {
         guard !running else { return }
-        guard !Store.shared.favAccessKey.isEmpty else { log("请先导入监控凭证"); return }
-        if !Store.shared.favSessionId.isEmpty { api.sessionId = Store.shared.favSessionId }
+        guard Store.shared.hasFavCredential else { log("请先导入监控凭证"); return }
         running = true
         log("开始监控，间隔 \(intervalMs)ms")
         task = Task { [weak self] in await self?.loop() }
@@ -324,44 +394,52 @@ final class MonitorEngine: ObservableObject {
             var page = 1
             var hasNext = true
             while hasNext && page <= 20 {
-                let (list, next) = await api.favorites(accessKey: st.favAccessKey, mid: st.favMid,
-                                                       ticket: st.favTicket, page: page)
+                let (list, next) = await api.favPage(pageNum: page, pageSize: 20,
+                                                     accessKey: st.favAccessKey, ticket: st.favTicket,
+                                                     mid: st.favMid, sessionId: st.favSessionId)
                 all.append(contentsOf: list)
                 hasNext = next
                 page += 1
             }
             let available = all.filter { $0.storeItemStatus == 0 && !$0.price.isEmpty }
-            favs = all
+            favs = all.map { f in
+                var x = f
+                x.isOrdered = orderedSet.contains(f.itemsId)
+                return x
+            }
             log("扫描完成：收藏夹 \(all.count) 件，有货 \(available.count) 件")
-            if autoOrder, let target = available.first(where: { !orderedSet().contains($0.itemsId) }) {
-                log("有货自动下单：\(target.itemsId)")
-                Task { await self.orderOne(target) }
+            if autoOrder {
+                for item in available where !orderedSet.contains(item.itemsId) && !uncheckedSet.contains(item.itemsId) {
+                    log("有货自动下单：\(item.itemsId)")
+                    await orderOne(item)
+                    break
+                }
             }
             try? await Task.sleep(nanoseconds: UInt64(intervalMs) * 1_000_000)
         }
     }
 
-    private func orderedSet() -> Set<Int64> {
-        Set(Store.shared.orderedIds.split(separator: ",").compactMap { Int64($0) })
-    }
-
     private func orderOne(_ item: FavItem) async {
         let st = Store.shared
         guard let info = await api.itemInfo(itemsId: item.itemsId) else { return }
-        let pi = PresaleItem(itemsId: item.itemsId, skuId: info.skuId, price: info.price)
-        let c = await api.confirm(items: [pi], accessKey: st.orderAccessKey,
-                                  mid: st.orderMid, ticket: st.orderTicket)
-        guard c.success, OrderEngine.quoteOK(c.signInfo) else { return }
-        guard CreateGate.shared.tryAcquire() == .send else { return }
-        let r = await api.create(items: [pi], signInfo: c.signInfo, couponCodeId: c.couponCodeId,
-                                 accessKey: st.orderAccessKey, mid: st.orderMid, ticket: st.orderTicket,
-                                 distId: Int(st.orderDistId) ?? 0, notifyPhone: c.notifyPhone)
-        CreateGate.shared.finish(message: r.message)
-        if !r.orderIds.isEmpty {
-            var ids = Store.shared.orderedIds.split(separator: ",").map(String.init)
-            ids.append(String(item.itemsId))
-            Store.shared.orderedIds = ids.joined(separator: ",")
-            log("监控自动下单成功 \(item.itemsId) -> \(r.orderIdsText)")
+        let r = await api.orderCreateSingle(itemsId: item.itemsId, skuId: info.skuId, amount: info.price,
+                                            accessKey: st.orderAccessKey, ticket: st.orderTicket,
+                                            mid: st.orderMid, sessionId: st.orderSessionId,
+                                            distId: Int64(st.orderDistId) ?? 0)
+        if r.success {
+            orderedSet.insert(item.itemsId)
+            Store.shared.orderedIds = orderedSet.map(String.init).joined(separator: ",")
+            log("自动下单成功 \(item.itemsId) -> \(r.orderId)")
+            favs = favs.map { f in
+                var x = f; if f.itemsId == item.itemsId { x.isOrdered = true }; return x
+            }
+        } else {
+            log("自动下单失败 \(item.itemsId)：\(r.message)")
         }
+    }
+
+    func setUnchecked(_ id: Int64, unchecked: Bool) {
+        if unchecked { uncheckedSet.insert(id) } else { uncheckedSet.remove(id) }
+        Store.shared.uncheckedIds = uncheckedSet.map(String.init).joined(separator: ",")
     }
 }
