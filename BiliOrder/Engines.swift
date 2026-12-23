@@ -208,8 +208,11 @@ final class OrderEngine: ObservableObject {
             if p.isEmpty { appendLog("取支付串失败：\(msg)"); return }
             param = p
         }
-        _ = PayLauncher.openAlipay(payChannelParam: param)
-        appendLog("已拉起支付宝")
+        if PayLauncher.openAlipay(payChannelParam: param) {
+            appendLog("已拉起支付宝")
+        } else {
+            appendLog("拉起支付宝失败：canOpenURL(alipays://…) = false（检查 Info.plist 的 LSApplicationQueriesSchemes）")
+        }
     }
 
     private func statusLine(_ item: SavedItem, stats: PumpStats, rate: Double) -> String {
@@ -231,6 +234,7 @@ final class PresaleEngine: ObservableObject {
     @Published var inFlight = 0
     @Published var intervalMs: Int = Store.shared.presaleIntervalMs
     @Published var lanes: Int = ProbePump.clampLanes(Store.shared.presaleLanes)
+    @Published var autoPay: Bool = Store.shared.presaleAutoPay
 
     private var task: Task<Void, Never>?
     private let api = OrderAPI()
@@ -354,8 +358,12 @@ final class PresaleEngine: ObservableObject {
                     statusLine = "✅ 成单 \(r.orderIds.count) 单：\(r.orderIdsText)"
                     log("成单 \(r.orderIdsText)")
                     running = false
-                    // 对齐 Android PresaleFragment.autoPayIfNeeded：预售页成单后**无条件**拉起支付宝
-                    await autoPay(r)
+                    // 预售页「成单后自动跳转支付宝」开关，默认 true（= Android PresaleFragment.autoPayIfNeeded 的无条件行为）
+                    if autoPay {
+                        await launchAutoPay(r)
+                    } else {
+                        log("已成单，自动跳转支付宝开关关闭")
+                    }
                     return
                 }
                 statusLine = "未成单：\(String(r.message.prefix(40)))"
@@ -368,7 +376,7 @@ final class PresaleEngine: ObservableObject {
         }
     }
 
-    private func autoPay(_ r: OrderResult) async {
+    private func launchAutoPay(_ r: OrderResult) async {
         let st = Store.shared
         var param = r.payChannelParam
         if param.isEmpty && !r.payInfo.isEmpty {
@@ -380,7 +388,13 @@ final class PresaleEngine: ObservableObject {
             if p.isEmpty { log("取支付串失败：\(msg)"); return }
             param = p
         }
-        if !param.isEmpty { _ = PayLauncher.openAlipay(payChannelParam: param); log("已拉起支付宝") }
+        if !param.isEmpty {
+            if PayLauncher.openAlipay(payChannelParam: param) {
+                log("已拉起支付宝")
+            } else {
+                log("拉起支付宝失败：canOpenURL(alipays://…) = false")
+            }
+        }
     }
 }
 
