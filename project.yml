@@ -11,6 +11,11 @@ targets:
     platform: iOS
     sources:
       - path: BiliOrder
+    dependencies:
+      - framework: vendor/AlipaySDK.xcframework
+        embed: true
+      - sdk: libz.tbd
+      - sdk: libc++.tbd
     info:
       path: BiliOrder/Info.plist
       properties:
@@ -23,6 +28,11 @@ targets:
         LSApplicationQueriesSchemes:
           - alipays
           - alipay
+          - alipayshare
+        CFBundleURLTypes:
+          - CFBundleURLName: com.example.biliorder.alipaycallback
+            CFBundleURLSchemes:
+              - biliorder
     scheme:
       testTargets: []
       gatherCoverageData: false
