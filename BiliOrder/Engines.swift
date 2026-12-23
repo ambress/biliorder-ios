@@ -67,6 +67,7 @@ final class OrderEngine: ObservableObject {
             appendLog("请先导入凭证"); return
         }
         CreateGate.shared.resetCounters()
+        if !Store.shared.orderSessionId.isEmpty { api.sessionId = Store.shared.orderSessionId }
         running = true
         appendLog("开始撞单：\(checked.count) 个商品")
         for it in checked {
@@ -177,7 +178,8 @@ final class PresaleEngine: ObservableObject {
     @Published var successOrders: [String] = []
 
     private var task: Task<Void, Never>?
-    private let api = OrderAPI()
+    // 预售页**独立**的设备身份（对齐 Android：预售页用自己那份抓包头，与下单页互不共用）
+    private let api = OrderAPI(profile: DeviceProfile(seed: "PHK110|OnePlus|9090300|alifenfa|presale"))
 
     func save() { Store.shared.presaleItems = items }
     func log(_ s: String) {
@@ -218,14 +220,15 @@ final class PresaleEngine: ObservableObject {
 
     private func loop(_ enabled: [PresaleItem]) async {
         let st = Store.shared
+        if !st.presaleSessionId.isEmpty { api.sessionId = st.presaleSessionId }
         while running && !Task.isCancelled {
             if CreateGate.shared.isBraked() {
                 statusLine = "⛔ 刹车中 剩 \(Int(CreateGate.shared.brakeRemainMs() / 1000))s"
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 continue
             }
-            let c = await api.confirm(items: enabled, accessKey: st.orderAccessKey,
-                                      mid: st.orderMid, ticket: st.orderTicket)
+            let c = await api.confirm(items: enabled, accessKey: st.presaleAccessKey,
+                                      mid: st.presaleMid, ticket: st.presaleTicket)
             if !c.success {
                 statusLine = "确认失败：\(c.message.prefix(40))"
                 try? await Task.sleep(nanoseconds: UInt64(st.presaleIntervalMs) * 1_000_000)
@@ -247,8 +250,8 @@ final class PresaleEngine: ObservableObject {
             switch CreateGate.shared.tryAcquire() {
             case .send:
                 let r = await api.create(items: enabled, signInfo: c.signInfo, couponCodeId: c.couponCodeId,
-                                         accessKey: st.orderAccessKey, mid: st.orderMid, ticket: st.orderTicket,
-                                         distId: Int(st.orderDistId) ?? 0, notifyPhone: c.notifyPhone)
+                                         accessKey: st.presaleAccessKey, mid: st.presaleMid, ticket: st.presaleTicket,
+                                         distId: Int(st.presaleDistId) ?? 0, notifyPhone: c.notifyPhone)
                 CreateGate.shared.finish(message: r.message)
                 if !r.orderIds.isEmpty {
                     successOrders = r.orderIds
@@ -277,9 +280,9 @@ final class PresaleEngine: ObservableObject {
         }
         guard !r.payInfo.isEmpty else { return }
         let pay = PayAPI()
-        let (param, msg) = await pay.pay(payInfo: r.payInfo, accessKey: st.orderAccessKey,
-                                         mid: st.orderMid, ticket: st.orderTicket,
-                                         sessionId: st.orderSessionId)
+        let (param, msg) = await pay.pay(payInfo: r.payInfo, accessKey: st.presaleAccessKey,
+                                         mid: st.presaleMid, ticket: st.presaleTicket,
+                                         sessionId: st.presaleSessionId)
         if !param.isEmpty { _ = PayLauncher.openAlipay(payChannelParam: param); log("已拉起支付宝") }
         else { log("取支付串失败：\(msg)") }
     }
@@ -295,7 +298,8 @@ final class MonitorEngine: ObservableObject {
     @Published var autoOrder: Bool = Store.shared.autoOrder
 
     private var task: Task<Void, Never>?
-    private let api = OrderAPI()
+    // 监控页**独立**的设备身份（对齐 Android：监控用自己那份抓包头）
+    private let api = OrderAPI(profile: DeviceProfile(seed: "PHK110|OnePlus|9090300|alifenfa|fav"))
 
     func log(_ s: String) {
         logLines.append("\(OrderEngine.hhmmss()) \(s)")
@@ -305,6 +309,7 @@ final class MonitorEngine: ObservableObject {
     func start() {
         guard !running else { return }
         guard !Store.shared.favAccessKey.isEmpty else { log("请先导入监控凭证"); return }
+        if !Store.shared.favSessionId.isEmpty { api.sessionId = Store.shared.favSessionId }
         running = true
         log("开始监控，间隔 \(intervalMs)ms")
         task = Task { [weak self] in await self?.loop() }
