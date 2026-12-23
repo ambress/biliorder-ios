@@ -1,0 +1,53 @@
+name: build-ios-ipa-alt
+
+# 娌℃湁 Mac 涔熻兘鍑?IPA锛欸itHub 鐨?macOS runner 鍏嶈垂甯綘缂栬瘧銆?# 瑙﹀彂鏂瑰紡锛歱ush 鍒?main锛屾垨 Actions 椤甸潰鐐?Run workflow銆?
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project BiliOrder.xcodeproj \
+            -scheme BiliOrder \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p out/Payload
+          cp -R build/Build/Products/Release-iphoneos/BiliOrder.app out/Payload/
+          cd out
+          zip -r ../BiliOrder-unsigned.ipa Payload
+          ls -lh ../BiliOrder-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BiliOrder-unsigned-ipa
+          path: BiliOrder-unsigned.ipa
+          if-no-files-found: error
