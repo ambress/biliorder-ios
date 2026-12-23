@@ -34,7 +34,7 @@ enum PayLauncher {
 
     /// 支付宝回跳本 App 时把 URL 交回 SDK（在 App 的 onOpenURL 里调）
     static func handleOpenURL(_ url: URL, onResult: @escaping (String) -> Void) {
-        AlipaySDK.defaultService().processOrderWithPaymentResult(url) { result in
+        AlipaySDK.defaultService().processOrder(withPaymentResult: url) { result in
             let dic = result ?? [:]
             let status = (dic["resultStatus"] as? String) ?? "?"
             let memo = (dic["memo"] as? String) ?? ""
