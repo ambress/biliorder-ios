@@ -15,7 +15,7 @@ enum Pacing {
     enum Bottleneck { case interval, window }
 
     /// interval ± jitter（对称，均值 0）；jitter=0 时等于 interval
-    static func waitMs(intervalMs: Int, jitterMs: Int, rnd: inout RandomNumberGenerator) -> Int {
+    static func waitMs<R: RandomNumberGenerator>(intervalMs: Int, jitterMs: Int, rnd: inout R) -> Int {
         var offset = 0
         if jitterMs > 0 {
             let span = jitterMs * 2 + 1
