@@ -1,0 +1,28 @@
+# XcodeGen 工程描述（Mac 上 `xcodegen generate` 生成 BiliOrder.xcodeproj）
+name: BiliOrder
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+targets:
+  BiliOrder:
+    type: application
+    platform: iOS
+    sources:
+      - path: BiliOrder
+    info:
+      path: BiliOrder/Info.plist
+    scheme:
+      testTargets: []
+      gatherCoverageData: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.biliorder.gate
+        PRODUCT_NAME: BiliOrder
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        INFOPLIST_FILE: BiliOrder/Info.plist
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: NO
