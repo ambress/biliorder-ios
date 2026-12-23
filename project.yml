@@ -16,6 +16,14 @@ targets:
         embed: true
       - sdk: libz.tbd
       - sdk: libc++.tbd
+      - sdk: WebKit.framework
+      - sdk: CoreTelephony.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: CFNetwork.framework
+      - sdk: CoreMotion.framework
+      - sdk: CoreText.framework
+      - sdk: QuartzCore.framework
+      - sdk: CoreGraphics.framework
     info:
       path: BiliOrder/Info.plist
       properties:
