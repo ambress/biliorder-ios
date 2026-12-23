@@ -10,7 +10,7 @@
 
 import Foundation
 
-enum CreateGateResult { case send, busy, tooSoon, braked }
+enum CreateGateResult: Equatable { case send, busy, tooSoon, braked }
 
 final class CreateGate {
     static let shared = CreateGate()
