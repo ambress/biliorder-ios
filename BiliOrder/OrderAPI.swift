@@ -482,8 +482,9 @@ final class OrderAPI {
             let detail = codeMsg.isEmpty ? "codeType=\(codeType)" : "codeType=\(codeType) codeMsg=\(codeMsg)"
             let kind = GrabGate.classify(success: success, orderCount: 0, message: detail)
             let msg = codeMsg.isEmpty ? (raw.isEmpty || raw == "null" ? GrabGate.humanMessage(kind, "") : raw) : codeMsg
-            BLog.shared.logBrief("create-fail", "没拿到订单号 kind=\(kind) msg=\(msg)（\(detail)）",
-                                 "没拿到订单号 kind=\(kind) msg=\(msg)（\(detail)）")
+            BLog.shared.logBrief("create-fail",
+                                 brief: "没拿到订单号 kind=\(kind) msg=\(msg)（\(detail)）",
+                                 full: "没拿到订单号 kind=\(kind) msg=\(msg)（\(detail)）")
             return OrderResult(success: false, orderId: "", orderIds: [], message: msg,
                                payInfo: payInfo, payChannelParam: payChannelParam)
         }
