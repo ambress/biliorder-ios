@@ -277,6 +277,28 @@ final class PresaleEngine: ObservableObject {
         log("已停止")
     }
 
+    /// 一轮 N 路 confirm（Android ProbePump 的 4 路并行探测）：错开 15ms 依次发出，全部回来后统一挑选
+    private func probeRound(_ enabled: [PresaleItem]) async -> [ConfirmResult] {
+        let st = Store.shared
+        let n = max(1, ProbePump.clampLanes(lanes))
+        return await withTaskGroup(of: ConfirmResult.self) { group in
+            for i in 0..<n {
+                let delay = UInt64(i * 15) * 1_000_000
+                group.addTask { [api] in
+                    if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+                    return await api.confirmMulti(items: enabled, accessKey: st.presaleAccessKey,
+                                                  ticket: st.presaleTicket, mid: st.presaleMid,
+                                                  sessionId: st.presaleSessionId,
+                                                  source: st.presaleSource, msource: st.presaleMsource,
+                                                  usePresale: true)
+                }
+            }
+            var out: [ConfirmResult] = []
+            for await r in group { out.append(r) }
+            return out
+        }
+    }
+
     private func loop(_ enabled: [PresaleItem]) async {
         let st = Store.shared
         while running && !Task.isCancelled {
@@ -285,27 +307,35 @@ final class PresaleEngine: ObservableObject {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 continue
             }
-            let c = await api.confirmMulti(items: enabled, accessKey: st.presaleAccessKey,
-                                           ticket: st.presaleTicket, mid: st.presaleMid,
-                                           sessionId: st.presaleSessionId,
-                                           source: st.presaleSource, msource: st.presaleMsource,
-                                           usePresale: true)
-            if !c.success {
-                statusLine = "确认失败：\(String(c.message.prefix(40)))"
+            let results = await probeRound(enabled)
+            let ok = results.filter { $0.success }
+            if ok.isEmpty {
+                statusLine = "确认失败：\(String(results.first?.message.prefix(40) ?? "无响应"))"
                 try? await Task.sleep(nanoseconds: UInt64(intervalMs) * 1_000_000)
                 continue
             }
-            if c.frontAmounts.count == enabled.count {
-                for (i, f) in c.frontAmounts.enumerated() where !f.isEmpty && f != "null" {
-                    if let idx = items.firstIndex(where: { $0.itemsId == enabled[i].itemsId }) {
-                        items[idx].frontAmount = f
+            // 「最新的可发报价」：从后往前找第一个 payTotalAmountAll > 0 的
+            let idx = ProbePump.newestQuotableIndex(ok.map { $0.payTotalAmountAll })
+            guard idx >= 0 else {
+                let latest = ok.last!
+                if latest.frontAmounts.count == enabled.count {
+                    for (i, f) in latest.frontAmounts.enumerated() where !f.isEmpty && f != "null" {
+                        if let k = items.firstIndex(where: { $0.itemsId == enabled[i].itemsId }) {
+                            items[k].frontAmount = f
+                        }
                     }
                 }
-            }
-            guard GrabGate.shouldCreate(c.payTotalAmountAll) else {
                 statusLine = "报价 0（未开售），只重试确认"
                 try? await Task.sleep(nanoseconds: UInt64(intervalMs) * 1_000_000)
                 continue
+            }
+            let c = ok[idx]
+            if c.frontAmounts.count == enabled.count {
+                for (i, f) in c.frontAmounts.enumerated() where !f.isEmpty && f != "null" {
+                    if let k = items.firstIndex(where: { $0.itemsId == enabled[i].itemsId }) {
+                        items[k].frontAmount = f
+                    }
+                }
             }
             switch CreateGate.shared.tryAcquire() {
             case .send:
