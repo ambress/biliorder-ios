@@ -68,11 +68,3 @@ struct OrderResult: Equatable {
     var orderIdsText: String { orderIds.isEmpty ? "无订单号" : orderIds.joined(separator: " / ") }
 }
 
-/// 从抓包原文里解析出来的凭证
-struct ParsedCredentials {
-    var accessKey: String = ""
-    var ticket: String = ""
-    var mid: String = ""
-    var sessionId: String = ""
-    var distId: String = "0"
-}
