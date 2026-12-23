@@ -1,3 +1,4 @@
+# XcodeGen 工程描述（Mac 上 `xcodegen generate` 生成 BiliOrder.xcodeproj）
 name: BiliOrder
 options:
   bundleIdPrefix: com.example
@@ -13,16 +14,6 @@ targets:
       - path: BiliOrder
     info:
       path: BiliOrder/Info.plist
-      properties:
-        CFBundleDisplayName: "\u649e\u5355 v2"
-        CFBundleShortVersionString: "2.0"
-        CFBundleVersion: "1"
-        UILaunchScreen: {}
-        UISupportedInterfaceOrientations:
-          - UIInterfaceOrientationPortrait
-        LSApplicationQueriesSchemes:
-          - alipays
-          - alipay
     scheme:
       testTargets: []
       gatherCoverageData: false
