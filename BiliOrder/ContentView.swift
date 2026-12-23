@@ -167,6 +167,7 @@ struct OrderSettingsView: View {
 struct PresaleView: View {
     @ObservedObject var engine: PresaleEngine
     @State private var newLink = ""
+    @State private var showImport = false
 
     var body: some View {
         NavigationView {
@@ -180,6 +181,7 @@ struct PresaleView: View {
                     Button(engine.running ? "停止" : "开始抢购") {
                         engine.running ? engine.stop() : engine.start()
                     }.buttonStyle(.borderedProminent)
+                    Button("导入预售凭证") { showImport = true }
                     Spacer()
                 }.padding()
 
@@ -210,6 +212,17 @@ struct PresaleView: View {
                 }.frame(height: 120)
             }
             .navigationTitle("预售")
+            .sheet(isPresented: $showImport) {
+                ImportSheet(isPresented: $showImport, kind: "预售") { c in
+                    let st = Store.shared
+                    st.presaleAccessKey = c.accessKey
+                    st.presaleTicket = c.ticket
+                    st.presaleMid = c.mid
+                    if !c.sessionId.isEmpty { st.presaleSessionId = c.sessionId }
+                    st.presaleDistId = c.distId
+                    engine.log("预售凭证已保存 mid=\(c.mid)")
+                }
+            }
         }
     }
 }
