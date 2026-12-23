@@ -1,27 +1,8 @@
 //
-//  OrderAPI.swift
-//  网络层：confirm / create / 商品详情 / 收藏夹。
-//  请求头全部本地算（DeviceIdentity + Signer），凭证只作为入参。
+//  OrderAPI.swift  —  网络层：confirm / create / 商品详情 / 分享链接解析 / 收藏夹
 //
 
 import Foundation
-
-struct ConfirmResult {
-    var success: Bool
-    var signInfo: String
-    var couponCodeId: String
-    var notifyPhone: String
-    var message: String
-}
-
-struct OrderResult {
-    var success: Bool
-    var orderId: String
-    var orderIds: [String]
-    var message: String
-    var payInfo: String
-    var payChannelParam: String
-}
 
 final class OrderAPI {
 
@@ -32,24 +13,25 @@ final class OrderAPI {
 
     let profile: DeviceProfile
     let session: URLSession
-    let sessionId: String
-    let lastMallSessionId: String = UUID().uuidString
+    var sessionId: String
+    let mallSessionId: String = UUID().uuidString
 
-    init(profile: DeviceProfile = DeviceProfile(), sessionId: String? = nil) {
+    let uaWeb = "Mozilla/5.0 (Linux; U; Android 15; zh-cn; PHK110 Build/AP3A.240617.008) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/115.0.5790.168 Mobile Safari/537.36 HeyTapBrowser/40.9.0.9"
+
+    init(profile: DeviceProfile = DeviceProfile(), sessionId: String = "") {
         self.profile = profile
-        self.sessionId = sessionId ?? DeviceIdentity.sessionId(profile)
+        self.sessionId = sessionId.isEmpty ? DeviceIdentity.sessionId(profile) : sessionId
         let cfg = URLSessionConfiguration.default
         cfg.httpMaximumConnectionsPerHost = 2
         cfg.timeoutIntervalForRequest = 10
         cfg.timeoutIntervalForResource = 15
-        cfg.httpShouldUsePipelining = true
         self.session = URLSession(configuration: cfg)
     }
 
     // ---------------------------------------------------------------- 头
-    func headers(mid: String, ticket: String, withCookie: Bool = false) -> [String: String] {
+    func headers(mid: String, ticket: String) -> [String: String] {
         let p = profile
-        var h: [String: String] = [
+        return [
             "accept": "*/*",
             "app-key": "android64",
             "bili-http-engine": "ignet",
@@ -76,51 +58,23 @@ final class OrderAPI {
             "x-bili-redirect": "1",
             "x-bili-ticket": ticket,
             "x-bili-trace-id": DeviceIdentity.traceId(),
-            "x-mall-client-session-id": lastMallSessionId
+            "x-mall-client-session-id": mallSessionId
         ]
-        if withCookie {
-            h["cookie"] = "buvid3=\(DeviceIdentity.buvid3(p)); buvid4=\(DeviceIdentity.buvid4(p)); buvid_fp=\(DeviceIdentity.buvidFp(p)); b_nut=\(Int(Date().timeIntervalSince1970))"
-        }
-        return h
     }
 
-    // ---------------------------------------------------------------- 收藏夹（监控页用）
-    func favorites(accessKey: String, mid: String, ticket: String, pageNum: Int = 1, pageSize: Int = 20) async -> [String] {
-        let body: [String: Any] = ["network": "WiFi", "pageNum": pageNum, "pageSize": pageSize]
-        do {
-            let url = Signer.url(OrderAPI.favURL, accessKey: accessKey)
-            let (code, data) = try await postJSON(url, body: body, headers: headers(mid: mid, ticket: ticket))
-            guard code == 200,
-                  let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  (json["success"] as? Bool) == true,
-                  let d = json["data"] as? [String: Any],
-                  let vo = d["vo"] as? [String: Any],
-                  let list = vo["list"] as? [[String: Any]] else { return [] }
-            return list.map { o in
-                let title = (o["title"] as? String) ?? ""
-                let id = o["itemsId"].map { String(describing: $0) } ?? ""
-                let priceDesc = (o["priceDesc"] as? [String])?.first ?? ""
-                return "\(id)  \(title)  \(priceDesc)"
-            }
-        } catch {
-            return []
-        }
-    }
-
-    // ---------------------------------------------------------------- 请求
+    // ---------------------------------------------------------------- 基础
     private func postJSON(_ url: URL, body: [String: Any], headers: [String: String]) async throws -> (Int, Data) {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
         let (data, resp) = try await session.data(for: req)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-        return (code, data)
+        return ((resp as? HTTPURLResponse)?.statusCode ?? -1, data)
     }
 
-    private func parseError(_ code: Int, _ data: Data) -> String {
+    private func nonJsonReason(_ code: Int, _ data: Data) -> String? {
         let text = String(data: data, encoding: .utf8) ?? ""
-        if text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") { return text }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") { return nil }
         switch code {
         case 412: return "http=412 被风控拦下(412)：放慢节拍，或重新抓包换 ticket 后再试"
         case 403: return "http=403 被拒绝(403)：凭证/ticket 可能已失效"
@@ -129,26 +83,28 @@ final class OrderAPI {
         }
     }
 
-    // ---------------------------------------------------------------- 确认订单
-    func confirm(itemsId: Int64, skuId: Int64, amount: String,
+    // ---------------------------------------------------------------- 确认订单（多件）
+    func confirm(items: [PresaleItem],
                  accessKey: String, mid: String, ticket: String) async -> ConfirmResult {
-        let total = String(format: "%.2f", Double(amount) ?? 0)
+        var total = 0.0
+        for it in items { total += (Double(it.price) ?? 0) * Double(it.skuNum) }
+        let totalStr = String(format: "%.2f", total)
         let body: [String: Any] = [
             "activityInfo": ["activityId": 0, "type": 0],
             "cartOrderType": "1",
-            "cartTotalMoneyAll": total,
+            "cartTotalMoneyAll": totalStr,
             "deviceInfo": profile.model,
             "deviceType": "3",
             "from": "",
-            "items": [[
-                "activityPrice": "", "cartId": 0, "frontPrice": "0",
-                "itemsId": itemsId, "preDepositPrice": "0",
-                "price": amount, "shopId": 0, "skuId": skuId, "skuNum": 1
-            ]],
+            "items": items.map { it -> [String: Any] in
+                ["activityPrice": "", "cartId": 0, "frontPrice": "0",
+                 "itemsId": it.itemsId, "preDepositPrice": "0",
+                 "price": it.price, "shopId": 0, "skuId": it.skuId, "skuNum": it.skuNum]
+            },
             "itemsInfo": [:] as [String: Any],
             "msource": "bilibiliapp",
             "newOrderInfo": 2,
-            "payTotalMoneyAll": total,
+            "payTotalMoneyAll": totalStr,
             "sdkVersion": "1.5.6",
             "secKill": 0,
             "source": "bilibiliapp",
@@ -158,44 +114,56 @@ final class OrderAPI {
         do {
             let url = Signer.url(OrderAPI.confirmURL, accessKey: accessKey)
             let (code, data) = try await postJSON(url, body: body, headers: headers(mid: mid, ticket: ticket))
-            if code != 200 || !(String(data: data, encoding: .utf8) ?? "").hasPrefix("{") {
-                return ConfirmResult(success: false, signInfo: "", couponCodeId: "", notifyPhone: "", message: parseError(code, data))
+            if let reason = nonJsonReason(code, data) {
+                return ConfirmResult(success: false, message: reason)
             }
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return ConfirmResult(success: false, signInfo: "", couponCodeId: "", notifyPhone: "", message: "JSON 解析失败")
+                return ConfirmResult(success: false, message: "JSON 解析失败")
             }
             let ok = (json["success"] as? Bool) ?? false
             let d = (json["data"] as? [String: Any]) ?? [:]
             var signInfo = ""
             if let s = d["signInfo"] as? String { signInfo = s }
-            else if let o = d["signInfo"] as? [String: Any], let data = try? JSONSerialization.data(withJSONObject: o) {
+            else if let o = d["signInfo"] as? [String: Any],
+                    let data = try? JSONSerialization.data(withJSONObject: o) {
                 signInfo = String(data: data, encoding: .utf8) ?? ""
             }
-            let coupon = (d["couponCodeId"] as? String) ?? ""
-            let phone = (d["notifyPhone"] as? String) ?? ""
-            return ConfirmResult(success: ok, signInfo: signInfo, couponCodeId: coupon, notifyPhone: phone,
-                                 message: (json["message"] as? String) ?? "")
+            var front: [String] = []
+            if let list = d["itemsList"] as? [[String: Any]] {
+                for it in list { front.append((it["frontAmount"] as? String) ?? "") }
+            }
+            var quoted = ""
+            if let o = try? JSONSerialization.jsonObject(with: Data(signInfo.utf8)) as? [String: Any] {
+                quoted = String(describing: o["payTotalAmountAll"] ?? "")
+            }
+            return ConfirmResult(success: ok, signInfo: signInfo,
+                                 couponCodeId: (d["couponCodeId"] as? String) ?? "",
+                                 message: (json["message"] as? String) ?? "",
+                                 notifyPhone: (d["notifyPhone"] as? String) ?? "",
+                                 frontAmounts: front,
+                                 payTotalAmountAll: quoted)
         } catch {
-            return ConfirmResult(success: false, signInfo: "", couponCodeId: "", notifyPhone: "", message: "网络异常：\(error.localizedDescription)")
+            return ConfirmResult(success: false, message: "网络异常：\(error.localizedDescription)")
         }
     }
 
-    // ---------------------------------------------------------------- 下单
-    func create(itemsId: Int64, skuId: Int64, amount: String, signInfo: String, couponCodeId: String,
-                accessKey: String, mid: String, ticket: String, distId: Int, notifyPhone: String = "") async -> OrderResult {
+    // ---------------------------------------------------------------- 下单（多件合单）
+    func create(items: [PresaleItem], signInfo: String, couponCodeId: String,
+                accessKey: String, mid: String, ticket: String,
+                distId: Int, notifyPhone: String = "") async -> OrderResult {
         let body: [String: Any] = [
             "buyerId": 0, "cartOrderType": "", "dcepBankCode": "",
             "deviceInfo": profile.model, "deviceType": "3",
             "distId": distId, "from": "", "notifyPhone": notifyPhone,
             "orders": [[
                 "shopId": 0, "merchantId": "0",
-                "items": [[
-                    "itemsId": String(itemsId), "shopId": "2233", "cartId": "0",
-                    "skuId": String(skuId), "amount": amount, "skuNum": 1,
-                    "frontAmount": "0", "preDepositAmount": "",
-                    "activityInfos": [] as [Any], "resourceType": 0,
-                    "resourceId": 0, "merchantId": "0"
-                ]],
+                "items": items.map { it -> [String: Any] in
+                    ["itemsId": String(it.itemsId), "shopId": it.shopId, "cartId": "0",
+                     "skuId": String(it.skuId), "amount": it.price, "skuNum": it.skuNum,
+                     "frontAmount": it.frontAmount, "preDepositAmount": "",
+                     "activityInfos": [] as [Any], "resourceType": 0,
+                     "resourceId": 0, "merchantId": "0"]
+                },
                 "couponCodeId": couponCodeId.isEmpty ? "-1" : couponCodeId
             ]],
             "payChannel": "alipay", "payChannelId": 10109, "realChannel": "open_alipay_quickpay",
@@ -206,29 +174,121 @@ final class OrderAPI {
         do {
             let url = Signer.url(OrderAPI.createURL, accessKey: accessKey)
             let (code, data) = try await postJSON(url, body: body, headers: headers(mid: mid, ticket: ticket))
-            if code != 200 || !(String(data: data, encoding: .utf8) ?? "").hasPrefix("{") {
-                return OrderResult(success: false, orderId: "", orderIds: [], message: parseError(code, data), payInfo: "", payChannelParam: "")
+            if let reason = nonJsonReason(code, data) {
+                return OrderResult(success: false, message: reason)
             }
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return OrderResult(success: false, orderId: "", orderIds: [], message: "JSON 解析失败", payInfo: "", payChannelParam: "")
+                return OrderResult(success: false, message: "JSON 解析失败")
             }
             let d = (json["data"] as? [String: Any]) ?? [:]
             var ids: [String] = []
-            if let list = d["orderList"] as? [Any] {
-                for x in list { ids.append(String(describing: x)) }
-            }
+            if let list = d["orderList"] as? [Any] { ids = list.map { String(describing: $0) } }
             var payInfo = ""
             if let s = d["payInfo"] as? String { payInfo = s }
-            else if let o = d["payInfo"] as? [String: Any], let dat = try? JSONSerialization.data(withJSONObject: o) {
+            else if let o = d["payInfo"] as? [String: Any],
+                    let dat = try? JSONSerialization.data(withJSONObject: o) {
                 payInfo = String(data: dat, encoding: .utf8) ?? ""
             }
-            let pcp = (d["payChannelParam"] as? String) ?? ""
             return OrderResult(success: (json["success"] as? Bool) ?? false,
                                orderId: ids.first ?? "", orderIds: ids,
                                message: (json["message"] as? String) ?? "",
-                               payInfo: payInfo, payChannelParam: pcp)
+                               payInfo: payInfo,
+                               payChannelParam: (d["payChannelParam"] as? String) ?? "")
         } catch {
-            return OrderResult(success: false, orderId: "", orderIds: [], message: "网络异常：\(error.localizedDescription)", payInfo: "", payChannelParam: "")
+            return OrderResult(success: false, message: "网络异常：\(error.localizedDescription)")
+        }
+    }
+
+    // ---------------------------------------------------------------- 商品详情
+    func itemInfo(itemsId: Int64) async -> (skuId: Int64, price: String, title: String)? {
+        let urlStr = "\(OrderAPI.detailURL)?itemsId=\(itemsId)&v=\(Int(Date().timeIntervalSince1970 * 1000))"
+        guard let url = URL(string: urlStr) else { return nil }
+        var req = URLRequest(url: url)
+        req.setValue(uaWeb, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("https://mall.bilibili.com/neul-next/detailuniversal/detail.html?page=detailuniversal_detail&itemsId=\(itemsId)",
+                     forHTTPHeaderField: "Referer")
+        do {
+            let (data, _) = try await session.data(for: req)
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (json["code"] as? Int) == 0,
+                  let d = json["data"] as? [String: Any] else { return nil }
+            let title = (d["name"] as? String) ?? ""
+            let skuVO = d["itemsSkuListVO"] as? [String: Any]
+            let skuList = skuVO?["itemsSkuList"] as? [[String: Any]]
+            let first = skuList?.first ?? [:]
+            let skuId = (first["id"] as? NSNumber)?.int64Value ?? 0
+            let price = (first["price"] as? String) ?? (d["price"] as? String) ?? ""
+            return (skuId, price, title)
+        } catch {
+            return nil
+        }
+    }
+
+    // ---------------------------------------------------------------- 分享链接 / itemsId 解析
+    func extractItemsId(_ raw: String) -> Int64? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        text = text.replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "%3D", with: "=")
+            .replacingOccurrences(of: "%3d", with: "=")
+        if let r = text.range(of: "(?i)\\bitems?_?id=(\\d+)", options: .regularExpression) {
+            let sub = String(text[r])
+            if let eq = sub.range(of: "=") {
+                let numStr = String(sub[eq.upperBound...])
+                if let v = Int64(numStr) { return v }
+            }
+        }
+        if text.count <= 19 && text.allSatisfy({ $0.isNumber }) { return Int64(text) }
+        return nil
+    }
+
+    func resolveItemsId(_ raw: String) async -> Int64? {
+        if let v = extractItemsId(raw) { return v }
+        guard let re = try? NSRegularExpression(pattern: "https?://[^\\s\"'<>，。；、（）()【】]+"),
+              let m = re.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+              let range = Range(m.range, in: raw) else { return nil }
+        let link = String(raw[range])
+        guard let url = URL(string: link) else { return nil }
+        var req = URLRequest(url: url)
+        req.setValue(uaWeb, forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, _) = try await session.data(for: req)
+            let body = String(data: data, encoding: .utf8) ?? ""
+            if let v = extractItemsId(body) { return v }
+            // 尝试在最终 URL 里找
+            if let finalURL = url.absoluteString as String?,
+               let v = extractItemsId(finalURL) { return v }
+            return nil
+        } catch { return nil }
+    }
+
+    // ---------------------------------------------------------------- 收藏夹
+    func favorites(accessKey: String, mid: String, ticket: String,
+                   page: Int, pageSize: Int = 20) async -> (items: [FavItem], hasNext: Bool) {
+        let body: [String: Any] = ["network": "WiFi", "pageNum": page, "pageSize": pageSize]
+        do {
+            let url = Signer.url(OrderAPI.favURL, accessKey: accessKey)
+            let (code, data) = try await postJSON(url, body: body, headers: headers(mid: mid, ticket: ticket))
+            guard code == 200,
+                  let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (json["success"] as? Bool) == true,
+                  let d = json["data"] as? [String: Any],
+                  let vo = d["vo"] as? [String: Any],
+                  let list = vo["list"] as? [[String: Any]] else { return ([], false) }
+            var out: [FavItem] = []
+            for o in list {
+                let itemsId = (o["itemsId"] as? NSNumber)?.int64Value ?? 0
+                let title = (o["title"] as? String) ?? ""
+                var price = ""
+                if let pd = o["priceDesc"] as? [String], let f = pd.first { price = f }
+                let storeText = (o["storeShowText"] as? String) ?? ""
+                let status = (o["storeItemStatus"] as? Int) ?? -1
+                out.append(FavItem(itemsId: itemsId, title: title, price: price,
+                                   storeShowText: storeText, storeItemStatus: status))
+            }
+            return (out, (vo["hasNextPage"] as? Bool) ?? false)
+        } catch {
+            return ([], false)
         }
     }
 }
