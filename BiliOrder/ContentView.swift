@@ -1,5 +1,5 @@
 //
-//  ContentView.swift  —  三个 Tab：下单 / 监控 / 预售（对齐 Android 三页）
+//  ContentView.swift  —  三个 Tab：下单 / 监控 / 预售（对齐 Android 三个 Fragment）
 //
 
 import SwiftUI
@@ -11,45 +11,34 @@ struct ContentView: View {
 
     var body: some View {
         TabView {
-            OrderView(engine: order)
-                .tabItem { Label("下单", systemImage: "cart") }
-            MonitorView(engine: monitor)
-                .tabItem { Label("监控", systemImage: "eye") }
-            PresaleView(engine: presale)
-                .tabItem { Label("预售", systemImage: "clock") }
+            OrderView(engine: order).tabItem { Label("下单", systemImage: "cart") }
+            MonitorView(engine: monitor).tabItem { Label("监控", systemImage: "eye") }
+            PresaleView(engine: presale).tabItem { Label("预售", systemImage: "clock") }
         }
     }
 }
 
-// ============================================================ 通用：导入凭证
-struct ImportSheet: View {
+// ============================================================ 通用：粘贴抓包
+struct RawSheet: View {
     @Binding var isPresented: Bool
-    var kind: String            // "订单" / "监控"
-    var onParsed: (ParsedCredentials) -> Void
+    var title: String
+    var onParse: (String) -> String?   // 返回错误信息（nil = 成功）
 
     @State private var raw = ""
-    @State private var tip = ""
+    @State private var err = ""
 
     var body: some View {
         NavigationView {
             VStack {
-                TextEditor(text: $raw)
-                    .font(.caption)
-                    .border(Color.gray.opacity(0.3))
-                    .frame(minHeight: 200)
-                Text(tip).font(.caption).foregroundColor(.red)
+                TextEditor(text: $raw).font(.caption2)
+                    .border(Color.gray.opacity(0.3)).frame(minHeight: 220)
+                Text(err).font(.caption).foregroundColor(.red)
                 Button("解析并保存") {
-                    if let c = ParseRequest.parse(raw) {
-                        onParsed(c)
-                        isPresented = false
-                    } else {
-                        tip = "解析失败：需要包含请求行（含 access_key）与 x-bili-ticket / x-bili-mid"
-                    }
-                }
-                .buttonStyle(.borderedProminent)
+                    if let e = onParse(raw) { err = e } else { isPresented = false }
+                }.buttonStyle(.borderedProminent)
             }
             .padding()
-            .navigationTitle("导入\(kind)凭证")
+            .navigationTitle(title)
             .toolbar { Button("取消") { isPresented = false } }
         }
     }
@@ -58,39 +47,32 @@ struct ImportSheet: View {
 // ============================================================ 下单页
 struct OrderView: View {
     @ObservedObject var engine: OrderEngine
-    @State private var showImport = false
     @State private var newItemsId = ""
+    @State private var showImport = false
     @State private var showSettings = false
 
     var body: some View {
         NavigationView {
             VStack(spacing: 0) {
                 HStack {
-                    TextField("输入 itemsId 或分享链接", text: $newItemsId)
-                        .textFieldStyle(.roundedBorder)
-                    Button("添加") {
-                        engine.addItem(itemsIdText: newItemsId)
-                        newItemsId = ""
-                    }
-                }
-                .padding(.horizontal)
+                    TextField("itemsId 或分享链接", text: $newItemsId).textFieldStyle(.roundedBorder)
+                    Button("获取并保存") { engine.addItem(newItemsId); newItemsId = "" }
+                }.padding(.horizontal)
 
                 HStack {
-                    Button(engine.running ? "停止" : "开始撞单") {
+                    Button(engine.running ? "停止" : "统一下单") {
                         engine.running ? engine.stop() : engine.start()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    Spacer()
+                    }.buttonStyle(.borderedProminent)
                     Button("导入凭证") { showImport = true }
                     Button("设置") { showSettings = true }
-                }
-                .padding()
+                    Spacer()
+                }.padding()
 
                 List {
                     ForEach(engine.items) { item in
                         VStack(alignment: .leading) {
                             HStack {
-                                Button(action: { engine.toggle(item) }) {
+                                Button { engine.toggle(item) } label: {
                                     Image(systemName: item.isChecked ? "checkmark.square.fill" : "square")
                                 }
                                 Text(item.name.isEmpty ? "\(item.itemsId)" : item.name).lineLimit(1)
@@ -98,7 +80,7 @@ struct OrderView: View {
                                 Text("¥\(item.amount)").font(.caption)
                             }
                             Text("itemsId=\(item.itemsId) skuId=\(item.skuId)").font(.caption2).foregroundColor(.secondary)
-                            if let s = engine.status[item.itemsId] {
+                            if let s = engine.itemStatus[item.itemsId] {
                                 Text(s).font(.caption2).foregroundColor(.orange)
                             }
                         }
@@ -109,54 +91,62 @@ struct OrderView: View {
                 ScrollView {
                     VStack(alignment: .leading) {
                         Text(CreateGate.shared.statusText()).font(.caption2).foregroundColor(.secondary)
-                        ForEach(engine.logLines.suffix(30).reversed(), id: \.self) { line in
-                            Text(line).font(.caption2).frame(maxWidth: .infinity, alignment: .leading)
+                        ForEach(engine.logLines.suffix(30).reversed(), id: \.self) { l in
+                            Text(l).font(.caption2).frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }.padding(.horizontal)
-                }
-                .frame(height: 120)
+                }.frame(height: 110)
             }
             .navigationTitle("下单")
             .sheet(isPresented: $showImport) {
-                ImportSheet(isPresented: $showImport, kind: "订单") { c in
+                RawSheet(isPresented: $showImport, title: "粘贴下单抓包请求") { raw in
+                    guard let c = ParseRequest.parseOrder(raw) else {
+                        return "解析失败：需要请求行(含 access_key) + x-bili-ticket + x-bili-mid + body"
+                    }
                     let st = Store.shared
                     st.orderAccessKey = c.accessKey
                     st.orderTicket = c.ticket
                     st.orderMid = c.mid
-                    if !c.sessionId.isEmpty { st.orderSessionId = c.sessionId }
-                    st.orderDistId = c.distId
-                    engine.appendLog("凭证已保存 mid=\(c.mid)")
+                    st.orderSessionId = c.sessionId
+                    st.orderBodyTemplate = c.bodyTemplate
+                    st.orderDistId = String(c.distId)
+                    st.orderSource = c.source
+                    st.orderMsource = c.msource
+                    st.orderHeadersJson = (try? JSONSerialization.data(withJSONObject: c.headers))
+                        .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+                    engine.appendLog("导入成功（含 \(c.headers.count) 个 Header）")
+                    return nil
                 }
             }
-            .sheet(isPresented: $showSettings) { OrderSettingsView() }
+            .sheet(isPresented: $showSettings) { OrderSettingsView(engine: engine) }
         }
     }
 }
 
 struct OrderSettingsView: View {
-    @State private var interval = Store.shared.orderIntervalMs
-    @State private var jitter = Store.shared.orderJitterMs
-    @State private var window = Store.shared.orderWindow
-    @State private var autoPay = Store.shared.autoPay
+    @ObservedObject var engine: OrderEngine
     @Environment(\.dismiss) var dismiss
 
     var body: some View {
         NavigationView {
             Form {
                 Section("节拍") {
-                    Stepper("发送间隔 \(interval)ms", value: $interval, in: 0...2000, step: 10)
-                    Stepper("抖动 ±\(jitter)ms", value: $jitter, in: 0...500, step: 10)
-                    Stepper("在途窗口 \(window)", value: $window, in: 1...32)
+                    Stepper("发送间隔 \(engine.intervalMs)ms", value: $engine.intervalMs, in: 0...2000, step: 10)
+                    Stepper("抖动 ±\(engine.jitterMs)ms", value: $engine.jitterMs, in: 0...500, step: 10)
+                    Stepper("在途窗口 \(engine.window)", value: $engine.window, in: Pacing.MIN_IN_FLIGHT...Pacing.MAX_IN_FLIGHT)
                 }
                 Section("支付") {
-                    Toggle("下单成功后拉起支付宝", isOn: $autoPay)
+                    Toggle("下单成功后自动拉起支付宝", isOn: $engine.autoPay)
+                    Text("iOS 不支持无障碍自动输入支付宝密码（系统禁止跨 App 注入），密码需手动输入")
+                        .font(.caption2).foregroundColor(.secondary)
                 }
             }
             .navigationTitle("设置")
             .toolbar { Button("完成") {
-                let st = Store.shared
-                st.orderIntervalMs = interval; st.orderJitterMs = jitter
-                st.orderWindow = window; st.autoPay = autoPay
+                Store.shared.orderIntervalMs = engine.intervalMs
+                Store.shared.orderJitterMs = engine.jitterMs
+                Store.shared.orderWindow = engine.window
+                Store.shared.autoPay = engine.autoPay
                 dismiss()
             } }
         }
@@ -168,13 +158,18 @@ struct PresaleView: View {
     @ObservedObject var engine: PresaleEngine
     @State private var newLink = ""
     @State private var showImport = false
+    @State private var showSettings = false
 
     var body: some View {
         NavigationView {
             VStack(spacing: 0) {
                 HStack {
-                    TextField("itemsId 或分享链接", text: $newLink).textFieldStyle(.roundedBorder)
-                    Button("加入商品池") { engine.addItem(newLink); newLink = "" }
+                    TextField("itemsId 或分享链接（可一次粘多个）", text: $newLink).textFieldStyle(.roundedBorder)
+                    Button("加入商品池") {
+                        let tokens = newLink.split(whereSeparator: { ",，;；\n\r\t ".contains($0) })
+                        for t in tokens { engine.addItem(String(t)) }
+                        newLink = ""
+                    }
                 }.padding(.horizontal)
 
                 HStack {
@@ -182,6 +177,7 @@ struct PresaleView: View {
                         engine.running ? engine.stop() : engine.start()
                     }.buttonStyle(.borderedProminent)
                     Button("导入预售凭证") { showImport = true }
+                    Button("设置") { showSettings = true }
                     Spacer()
                 }.padding()
 
@@ -199,30 +195,60 @@ struct PresaleView: View {
                             Text("itemsId=\(item.itemsId) skuId=\(item.skuId) 定金 \(item.frontAmount)")
                                 .font(.caption2).foregroundColor(.secondary)
                         }
-                    }
-                    .onDelete { idx in engine.items.remove(atOffsets: idx); engine.save() }
+                    }.onDelete { idx in engine.items.remove(atOffsets: idx); engine.save() }
                 }
 
                 ScrollView {
                     VStack(alignment: .leading) {
-                        ForEach(engine.logLines.suffix(30).reversed(), id: \.self) { line in
-                            Text(line).font(.caption2).frame(maxWidth: .infinity, alignment: .leading)
+                        ForEach(engine.logLines.suffix(30).reversed(), id: \.self) { l in
+                            Text(l).font(.caption2).frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }.padding(.horizontal)
-                }.frame(height: 120)
+                }.frame(height: 110)
             }
             .navigationTitle("预售")
             .sheet(isPresented: $showImport) {
-                ImportSheet(isPresented: $showImport, kind: "预售") { c in
+                RawSheet(isPresented: $showImport, title: "粘贴预售抓包请求") { raw in
+                    guard let c = ParseRequest.parsePresale(raw) else {
+                        return "解析失败：需要请求行(含 access_key) + x-bili-ticket + x-bili-mid"
+                    }
                     let st = Store.shared
                     st.presaleAccessKey = c.accessKey
                     st.presaleTicket = c.ticket
                     st.presaleMid = c.mid
-                    if !c.sessionId.isEmpty { st.presaleSessionId = c.sessionId }
-                    st.presaleDistId = c.distId
-                    engine.log("预售凭证已保存 mid=\(c.mid)")
+                    st.presaleSessionId = c.sessionId
+                    st.presaleDistId = String(c.distId)
+                    st.presaleSource = c.source
+                    st.presaleMsource = c.msource
+                    st.presaleHeadersJson = (try? JSONSerialization.data(withJSONObject: c.headers))
+                        .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+                    engine.log("预售凭证已保存 mid=\(c.mid)，含 \(c.headers.count) 个 Header")
+                    return nil
                 }
             }
+            .sheet(isPresented: $showSettings) { PresaleSettingsView(engine: engine) }
+        }
+    }
+}
+
+struct PresaleSettingsView: View {
+    @ObservedObject var engine: PresaleEngine
+    @Environment(\.dismiss) var dismiss
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section("节拍") {
+                    Stepper("出发间隔 \(engine.intervalMs)ms", value: $engine.intervalMs, in: 0...1000, step: 10)
+                    Stepper("confirm 探测路数 \(engine.lanes)", value: $engine.lanes, in: ProbePump.MIN_LANES...ProbePump.MAX_LANES)
+                }
+            }
+            .navigationTitle("预售设置")
+            .toolbar { Button("完成") {
+                Store.shared.presaleIntervalMs = engine.intervalMs
+                Store.shared.presaleLanes = ProbePump.clampLanes(engine.lanes)
+                dismiss()
+            } }
         }
     }
 }
@@ -252,7 +278,7 @@ struct MonitorView: View {
                     ForEach(engine.favs) { f in
                         VStack(alignment: .leading) {
                             Text(f.title).lineLimit(1)
-                            Text("itemsId=\(f.itemsId) 价=\(f.price) 状态=\(f.storeItemStatus) \(f.storeShowText)")
+                            Text("itemsId=\(f.itemsId) 价=\(f.price) 状态=\(f.storeItemStatus) \(f.storeShowText)\(f.isOrdered ? " 已下单" : "")")
                                 .font(.caption2).foregroundColor(.secondary)
                         }
                     }
@@ -260,21 +286,25 @@ struct MonitorView: View {
 
                 ScrollView {
                     VStack(alignment: .leading) {
-                        ForEach(engine.logLines.suffix(20).reversed(), id: \.self) { line in
-                            Text(line).font(.caption2).frame(maxWidth: .infinity, alignment: .leading)
+                        ForEach(engine.logLines.suffix(20).reversed(), id: \.self) { l in
+                            Text(l).font(.caption2).frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }.padding(.horizontal)
                 }.frame(height: 100)
             }
             .navigationTitle("监控")
             .sheet(isPresented: $showImport) {
-                ImportSheet(isPresented: $showImport, kind: "监控") { c in
+                RawSheet(isPresented: $showImport, title: "粘贴监控抓包请求") { raw in
+                    guard let c = ParseRequest.parseFav(raw) else {
+                        return "解析失败：需要请求行(含 access_key) + x-bili-ticket + x-bili-mid"
+                    }
                     let st = Store.shared
                     st.favAccessKey = c.accessKey
                     st.favTicket = c.ticket
                     st.favMid = c.mid
-                    if !c.sessionId.isEmpty { st.favSessionId = c.sessionId }
+                    st.favSessionId = c.sessionId
                     engine.log("监控凭证已保存 mid=\(c.mid)")
+                    return nil
                 }
             }
             .onChange(of: engine.intervalMs) { v in Store.shared.monitorIntervalMs = v }
