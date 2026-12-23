@@ -17,6 +17,15 @@ final class Store {
     var orderSource: String    { get { d.string(forKey: "order_source") ?? "bilibiliapp" } set { d.set(newValue, forKey: "order_source") } }
     var orderMsource: String   { get { d.string(forKey: "order_msource") ?? "bilibiliapp" } set { d.set(newValue, forKey: "order_msource") } }
 
+    // ---------------- 预售页凭证（与下单页完全分开，对齐 Android presale_* 命名空间） ----------------
+    var presaleAccessKey: String { get { d.string(forKey: "presale_access_key") ?? "" } set { d.set(newValue, forKey: "presale_access_key") } }
+    var presaleTicket: String    { get { d.string(forKey: "presale_ticket") ?? "" } set { d.set(newValue, forKey: "presale_ticket") } }
+    var presaleMid: String       { get { d.string(forKey: "presale_mid") ?? "" } set { d.set(newValue, forKey: "presale_mid") } }
+    var presaleSessionId: String { get { d.string(forKey: "presale_session_id") ?? "" } set { d.set(newValue, forKey: "presale_session_id") } }
+    var presaleDistId: String    { get { d.string(forKey: "presale_dist_id") ?? "0" } set { d.set(newValue, forKey: "presale_dist_id") } }
+    var presaleSource: String    { get { d.string(forKey: "presale_source") ?? "bilibiliapp" } set { d.set(newValue, forKey: "presale_source") } }
+    var presaleMsource: String   { get { d.string(forKey: "presale_msource") ?? "bilibiliapp" } set { d.set(newValue, forKey: "presale_msource") } }
+
     // ---------------- 监控页凭证 ----------------
     var favAccessKey: String { get { d.string(forKey: "fav_access_key") ?? "" } set { d.set(newValue, forKey: "fav_access_key") } }
     var favTicket: String    { get { d.string(forKey: "fav_ticket") ?? "" } set { d.set(newValue, forKey: "fav_ticket") } }
