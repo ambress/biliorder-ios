@@ -86,7 +86,13 @@ final class Store {
     // ================= 设置 =================
     var paySchemeFirst: Bool { get { d.bool(forKey: "pay_scheme_first") } set { d.set(newValue, forKey: "pay_scheme_first") } }
     var debugLogVerbose: Bool { get { d.bool(forKey: "debug_log_verbose") } set { d.set(newValue, forKey: "debug_log_verbose") } }
-    var autoPay: Bool { get { d.bool(forKey: "auto_pay") } set { d.set(newValue, forKey: "auto_pay") } }
+    var autoPay: Bool {
+        get {
+            if let v = d.object(forKey: "auto_pay") as? Bool { return v }
+            return true   // 对齐 Android：PrefsHelper.getBoolean(KEY_AUTO_PAY, true) 默认 true
+        }
+        set { d.set(newValue, forKey: "auto_pay") }
+    }
     var autoOrder: Bool { get { d.bool(forKey: "auto_order") } set { d.set(newValue, forKey: "auto_order") } }
     var orderIntervalMs: Int { get { d.object(forKey: "order_interval_ms") as? Int ?? 50 } set { d.set(newValue, forKey: "order_interval_ms") } }
     var orderJitterMs: Int { get { d.object(forKey: "order_jitter_ms") as? Int ?? 0 } set { d.set(newValue, forKey: "order_jitter_ms") } }
