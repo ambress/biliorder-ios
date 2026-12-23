@@ -99,7 +99,7 @@ final class OrderEngine: ObservableObject {
                 try? await Task.sleep(nanoseconds: UInt64(st.orderIntervalMs) * 1_000_000)
                 continue
             }
-            guard quoteOK(ci.signInfo) else {
+            guard OrderEngine.quoteOK(ci.signInfo) else {
                 status[item.itemsId] = "报价 0（未开售），只重试确认"
                 try? await Task.sleep(nanoseconds: UInt64(st.orderIntervalMs) * 1_000_000)
                 continue
