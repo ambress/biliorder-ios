@@ -208,10 +208,12 @@ final class OrderEngine: ObservableObject {
             if p.isEmpty { appendLog("取支付串失败：\(msg)"); return }
             param = p
         }
-        if PayLauncher.openAlipay(payChannelParam: param) {
-            appendLog("已拉起支付宝")
+        if PayLauncher.openAlipaySDK(orderString: param, onResult: { msg in BLog.shared.log("pay", msg) }) {
+            appendLog("已交给支付宝 SDK 拉起收银台（payOrder fromScheme=\(PayLauncher.callbackScheme)）")
+        } else if PayLauncher.openAlipay(payChannelParam: param) {
+            appendLog("SDK 未拿到支付串，走 alipays:// 兜底投递")
         } else {
-            appendLog("拉起支付宝失败：canOpenURL(alipays://…) = false（检查 Info.plist 的 LSApplicationQueriesSchemes）")
+            appendLog("拉起支付宝失败：支付串为空")
         }
     }
 
@@ -389,10 +391,12 @@ final class PresaleEngine: ObservableObject {
             param = p
         }
         if !param.isEmpty {
-            if PayLauncher.openAlipay(payChannelParam: param) {
-                log("已拉起支付宝")
+            if PayLauncher.openAlipaySDK(orderString: param, onResult: { msg in BLog.shared.log("pay", msg) }) {
+                log("已交给支付宝 SDK 拉起收银台（payOrder fromScheme=\(PayLauncher.callbackScheme)）")
+            } else if PayLauncher.openAlipay(payChannelParam: param) {
+                log("SDK 未拿到支付串，走 alipays:// 兜底投递")
             } else {
-                log("拉起支付宝失败：canOpenURL(alipays://…) = false")
+                log("拉起支付宝失败：支付串为空")
             }
         }
     }
