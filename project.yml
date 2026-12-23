@@ -11,9 +11,12 @@ targets:
     platform: iOS
     sources:
       - path: BiliOrder
+      - path: vendor/AlipaySDK.bundle
+        buildPhase: resources
     dependencies:
       - framework: vendor/AlipaySDK.xcframework
-        embed: true
+        embed: false
+        codeSign: false
       - sdk: libz.tbd
       - sdk: libc++.tbd
       - sdk: WebKit.framework
