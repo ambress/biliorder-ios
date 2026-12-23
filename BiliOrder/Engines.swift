@@ -354,7 +354,8 @@ final class PresaleEngine: ObservableObject {
                     statusLine = "✅ 成单 \(r.orderIds.count) 单：\(r.orderIdsText)"
                     log("成单 \(r.orderIdsText)")
                     running = false
-                    if st.autoPay { await autoPay(r) }
+                    // 对齐 Android PresaleFragment.autoPayIfNeeded：预售页成单后**无条件**拉起支付宝
+                    await autoPay(r)
                     return
                 }
                 statusLine = "未成单：\(String(r.message.prefix(40)))"
