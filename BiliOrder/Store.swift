@@ -99,6 +99,13 @@ final class Store {
     var orderWindow: Int { get { d.object(forKey: "order_window") as? Int ?? 16 } set { d.set(newValue, forKey: "order_window") } }
     var presaleIntervalMs: Int { get { d.object(forKey: "presale_interval_ms") as? Int ?? 50 } set { d.set(newValue, forKey: "presale_interval_ms") } }
     var presaleLanes: Int { get { d.object(forKey: "presale_lanes") as? Int ?? 4 } set { d.set(newValue, forKey: "presale_lanes") } }
+    var presaleAutoPay: Bool {
+        get {
+            if let v = d.object(forKey: "presale_auto_pay") as? Bool { return v }
+            return true   // 默认 true：对齐 Android 预售页成单后无条件拉起支付宝
+        }
+        set { d.set(newValue, forKey: "presale_auto_pay") }
+    }
     var monitorIntervalMs: Int { get { d.object(forKey: "monitor_interval") as? Int ?? 5000 } set { d.set(newValue, forKey: "monitor_interval") } }
 
     // ================= 支付 =================
