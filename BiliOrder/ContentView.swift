@@ -183,6 +183,12 @@ struct PresaleView: View {
 
                 Text(engine.statusLine).font(.caption).padding(.horizontal)
 
+                HStack {
+                    Toggle("成单后自动跳转支付宝", isOn: $engine.autoPay).font(.caption)
+                    Spacer()
+                }.padding(.horizontal)
+                    .onChange(of: engine.autoPay) { v in Store.shared.presaleAutoPay = v }
+
                 List {
                     ForEach($engine.items) { $item in
                         VStack(alignment: .leading) {
@@ -242,11 +248,15 @@ struct PresaleSettingsView: View {
                     Stepper("出发间隔 \(engine.intervalMs)ms", value: $engine.intervalMs, in: 0...1000, step: 10)
                     Stepper("confirm 探测路数 \(engine.lanes)", value: $engine.lanes, in: ProbePump.MIN_LANES...ProbePump.MAX_LANES)
                 }
+                Section("支付") {
+                    Toggle("成单后自动跳转支付宝", isOn: $engine.autoPay)
+                }
             }
             .navigationTitle("预售设置")
             .toolbar { Button("完成") {
                 Store.shared.presaleIntervalMs = engine.intervalMs
                 Store.shared.presaleLanes = ProbePump.clampLanes(engine.lanes)
+                Store.shared.presaleAutoPay = engine.autoPay
                 dismiss()
             } }
         }
